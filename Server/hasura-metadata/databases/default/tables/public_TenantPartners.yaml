@@ -27,6 +27,13 @@ array_relationships:
         table:
           name: CdrRecords
           schema: public
+  - name: TenantPartnerLocationDeliveries
+    using:
+      foreign_key_constraint_on:
+        column: tenantPartnerId
+        table:
+          name: TenantPartnerLocationDeliveries
+          schema: public
   - name: TenantPartnerLocations
     using:
       foreign_key_constraint_on:
