@@ -106,6 +106,12 @@ export class Transaction extends BaseModelWithTenant implements ITransactionDto 
   @Column(DataType.BIGINT)
   declare timeSpentCharging?: number | null;
 
+  /**
+   * Register reading at transaction start, in kWh. In-session totalKwh is measured from it.
+   */
+  @Column(DataType.DECIMAL)
+  declare meterStart?: number | null;
+
   @Column(DataType.DECIMAL)
   declare totalKwh?: number | null;
 

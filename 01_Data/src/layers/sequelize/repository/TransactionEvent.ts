@@ -344,10 +344,9 @@ export class SequelizeTransactionEventRepository
       const meterValueTypes = allMeterValues.map((meterValue) =>
         MeterValueMapper.toMeterValueType(meterValue),
       );
-      await finalTransaction.update(
-        { totalKwh: MeterValueUtils.getTotalKwh(meterValueTypes) },
-        { transaction: sequelizeTransaction },
-      );
+      await finalTransaction.update(this.totalKwhUpdate(finalTransaction, meterValueTypes), {
+        transaction: sequelizeTransaction,
+      });
       await finalTransaction.reload({
         include: [
           {
@@ -635,7 +634,27 @@ export class SequelizeTransactionEventRepository
     const meterValueTypes = allMeterValues.map((meterValue) =>
       MeterValueMapper.toMeterValueType(meterValue),
     );
-    await transaction.update({ totalKwh: MeterValueUtils.getTotalKwh(meterValueTypes) });
+    await transaction.update(this.totalKwhUpdate(transaction, meterValueTypes));
+  }
+
+  /**
+   * Fields to update after new meter values: totalKwh measured from the transaction's
+   * meterStart, plus meterStart itself when the transaction had none and it could be taken from
+   * the first register reading (upstream citrineos-core ad1c7f547 fallback).
+   */
+  private totalKwhUpdate(
+    transaction: Transaction,
+    meterValueTypes: OCPP2_0_1.MeterValueType[],
+  ): { totalKwh: number; meterStart?: number } {
+    const { totalKwh, meterStart } = MeterValueUtils.getTransactionKwh(
+      meterValueTypes,
+      transaction.meterStart,
+    );
+    const hasMeterStart = transaction.meterStart !== null && transaction.meterStart !== undefined;
+    if (!hasMeterStart && meterStart !== null) {
+      return { totalKwh, meterStart };
+    }
+    return { totalKwh };
   }
 
   async createTransactionByStartTransaction(
@@ -693,6 +712,8 @@ export class SequelizeTransactionEventRepository
         isActive: true,
         transactionId: transactionId.toString(),
         authorizationId: authorization ? authorization.id : null,
+        // OCPP 1.6 meterStart is in Wh; Transaction.meterStart is in kWh.
+        meterStart: request.meterStart / 1000,
         startTime: request.timestamp,
       });
 

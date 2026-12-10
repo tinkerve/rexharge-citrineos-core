@@ -30,6 +30,7 @@ export interface ITransactionDto extends IBaseDto {
   stopTransaction?: IStopTransactionDto;
   chargingState?: any;
   timeSpentCharging?: number | null;
+  meterStart?: number | null;
   totalKwh?: number | null;
   stoppedReason?: any;
   remoteStartId?: number | null;
@@ -60,6 +61,7 @@ export enum TransactionDtoProps {
   stopTransaction = 'stopTransaction',
   chargingState = 'chargingState',
   timeSpentCharging = 'timeSpentCharging',
+  meterStart = 'meterStart',
   totalKwh = 'totalKwh',
   stoppedReason = 'stoppedReason',
   remoteStartId = 'remoteStartId',

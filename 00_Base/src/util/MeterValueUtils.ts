@@ -13,10 +13,20 @@ export class MeterValueUtils {
   /**
    * Calculate the total Kwh
    *
+   * Same design as upstream citrineos-core ad1c7f547: register readings are measured from the
+   * transaction's meterStart when it is known, interval readings are added to currentTotal.
+   *
    * @param {array} meterValues - meterValues of a transaction.
+   * @param {number} currentTotal - kWh already counted; interval readings are added to it.
+   * @param {number} meterStart - register reading at transaction start, in kWh. When given,
+   * register readings give latest - meterStart (never below 0). Otherwise last - first.
    * @return {number} total Kwh based on the best available energy measurement.
    */
-  public static getTotalKwh(meterValues: OCPP2_0_1.MeterValueType[]): number {
+  public static getTotalKwh(
+    meterValues: OCPP2_0_1.MeterValueType[],
+    currentTotal: number,
+    meterStart?: number,
+  ): number {
     const filteredValues = this.filterValidMeterValues(meterValues);
     if (filteredValues.length === 0) {
       return 0;
@@ -25,13 +35,17 @@ export class MeterValueUtils {
     const registerMap = this.getRegisterValuesMap(filteredValues);
     if (registerMap.size > 0) {
       const sorted = this.getSortedKwhByTimestampAscending(registerMap);
-      return this.calculateTotalKwh(sorted);
+      if (meterStart === undefined) {
+        return this.calculateTotalKwh(sorted);
+      }
+      // Not in upstream: a meter reset or a wrong meterStart must not give negative kWh.
+      return Math.max(0, sorted[sorted.length - 1] - meterStart);
     }
 
     const intervalMap = this.getIntervalValuesMap(filteredValues);
     if (intervalMap.size > 0) {
       const sorted = this.getSortedKwhByTimestampAscending(intervalMap);
-      return sorted.reduce((sum, v) => sum + v, 0);
+      return sorted.reduce((sum, v) => sum + v, currentTotal);
     }
 
     const netMap = this.getNetValuesMap(filteredValues);
@@ -41,6 +55,49 @@ export class MeterValueUtils {
     }
 
     return 0;
+  }
+
+  /**
+   * Total kWh of a transaction from all its meter values, measured from its meterStart.
+   * When the transaction has no meterStart yet, the first register reading is used, and the
+   * caller should persist the returned meterStart (upstream ad1c7f547 fallback).
+   * @param meterValues all meterValues of the transaction.
+   * @param meterStart the transaction's meterStart in kWh. Postgres returns DECIMAL as a string,
+   * so it is converted with Number().
+   * @returns totalKwh, and the meterStart it was measured from (null when still unknown).
+   */
+  public static getTransactionKwh(
+    meterValues: OCPP2_0_1.MeterValueType[],
+    meterStart: number | null | undefined,
+  ): { totalKwh: number; meterStart: number | null } {
+    const baseline =
+      meterStart === null || meterStart === undefined
+        ? this.getMeterStart(meterValues)
+        : Number(meterStart);
+    // All meter values are passed, so interval readings are summed from 0, not added to a total.
+    const totalKwh = this.getTotalKwh(meterValues, 0, baseline ?? undefined);
+    return { totalKwh, meterStart: baseline };
+  }
+
+  /**
+   * The earliest register reading of the given meter values, in kWh. Callers persist it as the
+   * transaction's meterStart when the transaction has none (OCPP 2.0.1, or OCPP 1.6 transactions
+   * started before Transaction.meterStart existed).
+   * @param meterValues meterValues of a transaction.
+   * @returns the earliest register reading in kWh, or null when there is none.
+   */
+  public static getMeterStart(meterValues: OCPP2_0_1.MeterValueType[]): number | null {
+    const filteredValues = this.filterValidMeterValues(meterValues);
+    if (filteredValues.length === 0) {
+      return null;
+    }
+
+    const registerMap = this.getRegisterValuesMap(filteredValues);
+    if (registerMap.size > 0) {
+      return this.getSortedKwhByTimestampAscending(registerMap)[0];
+    }
+
+    return null;
   }
 
   /**

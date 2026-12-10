@@ -58,10 +58,17 @@ export class TransactionService {
     const meterValueTypes = meterValues.map((meterValue) =>
       OCPP2_0_1_Mapper.MeterValueMapper.toMeterValueType(meterValue),
     );
-    const totalKwh = MeterValueUtils.getTotalKwh(meterValueTypes);
+    // Measure from the transaction's meterStart; when it has none, persist the first register
+    // reading as meterStart (upstream citrineos-core ad1c7f547 fallback).
+    const transaction = await Transaction.findByPk(transactionDbId);
+    const hasMeterStart = transaction?.meterStart !== null && transaction?.meterStart !== undefined;
+    const { totalKwh, meterStart } = MeterValueUtils.getTransactionKwh(
+      meterValueTypes,
+      transaction?.meterStart,
+    );
 
     await Transaction.update(
-      { totalKwh: totalKwh },
+      !hasMeterStart && meterStart !== null ? { totalKwh, meterStart } : { totalKwh },
       { where: { id: transactionDbId }, returning: false },
     );
 

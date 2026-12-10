@@ -6,6 +6,8 @@ import {
   IOCPPMessageRepository,
   IReservationRepository,
   ITransactionEventRepository,
+  MeterValue,
+  Transaction,
 } from '@citrineos/data';
 import {
   AuthorizationStatusType,
@@ -294,6 +296,75 @@ describe('TransactionService', () => {
       expect(response.idTagInfo.status).toBe(OCPP1_6.StartTransactionResponseStatus.ConcurrentTx);
       expect(response.idTagInfo.parentIdTag).toBeUndefined();
       expect(response.idTagInfo.expiryDate).toBeUndefined();
+    });
+  });
+
+  describe('recalculateTotalKwh', () => {
+    const transactionDbId = 10;
+    const whMeterValue = (timestamp: string, value: number) =>
+      ({
+        timestamp,
+        sampledValue: [
+          {
+            measurand: 'Energy.Active.Import.Register',
+            unitOfMeasure: { unit: 'Wh' },
+            value,
+          },
+        ],
+      }) as unknown as MeterValue;
+
+    let transactionUpdate: jest.SpyInstance;
+    let transactionFind: jest.SpyInstance;
+
+    beforeEach(() => {
+      transactionEventRepository.readAllMeterValuesByTransactionDataBaseId = jest
+        .fn()
+        .mockResolvedValue([
+          whMeterValue('2026-12-09T05:15:30Z', 1500),
+          whMeterValue('2026-12-09T05:15:40Z', 3000),
+        ]);
+      transactionUpdate = jest
+        .spyOn(Transaction, 'update')
+        .mockResolvedValue([1] as unknown as [affectedCount: number]);
+    });
+
+    afterEach(() => {
+      transactionUpdate.mockRestore();
+      transactionFind.mockRestore();
+    });
+
+    it('measures from the transaction meterStart', async () => {
+      transactionFind = jest
+        .spyOn(Transaction, 'findByPk')
+        .mockResolvedValue({ id: transactionDbId, meterStart: '1' } as unknown as Transaction);
+
+      const totalKwh = await transactionService.recalculateTotalKwh(
+        DEFAULT_TENANT_ID,
+        transactionDbId,
+      );
+
+      expect(totalKwh).toBe(2);
+      expect(transactionUpdate).toHaveBeenCalledWith(
+        { totalKwh: 2 },
+        expect.objectContaining({ where: { id: transactionDbId } }),
+      );
+    });
+
+    it('persists the first register reading as meterStart when the transaction has none', async () => {
+      transactionFind = jest
+        .spyOn(Transaction, 'findByPk')
+        .mockResolvedValue({ id: transactionDbId, meterStart: null } as unknown as Transaction);
+
+      const totalKwh = await transactionService.recalculateTotalKwh(
+        DEFAULT_TENANT_ID,
+        transactionDbId,
+      );
+
+      expect(totalKwh).toBe(1.5);
+      expect(transactionUpdate).toHaveBeenCalledWith(
+        { totalKwh: 1.5, meterStart: 1.5 },
+        expect.objectContaining({ where: { id: transactionDbId } }),
+      );
     });
   });
 });
