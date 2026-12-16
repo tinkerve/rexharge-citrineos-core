@@ -46,6 +46,9 @@ function buildRepository(overrides: {
   chargingStationSequence?: object;
 }) {
   const sequelize = {
+    query: jest.fn(async (sql: string) =>
+      sql.includes('to_regclass') ? [[{ installed: true }]] : [],
+    ),
     transaction: async (callback: (t: object) => Promise<unknown>) => callback({}),
   } as unknown as Sequelize;
   return new SequelizeTransactionEventRepository(
@@ -161,7 +164,7 @@ describe('SequelizeTransactionEventRepository.createTransactionByStartTransactio
       },
       authorization: { readOnlyOneByQuery: jest.fn(async () => undefined) },
       chargingStationSequence: { getNextSequenceValue: jest.fn(async () => 1749) },
-      station: { readByKey: jest.fn(async () => ({ locationId: 1 })) },
+      station: { readOnlyOneByQuery: jest.fn(async () => ({ locationId: 1 })) },
       startTransaction: { emit: jest.fn() },
       transaction: { emit: jest.fn() },
     });

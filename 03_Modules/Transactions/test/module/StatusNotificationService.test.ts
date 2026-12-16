@@ -41,6 +41,7 @@ describe('StatusNotificationService', () => {
       addStatusNotificationToChargingStation: jest.fn(),
       readChargingStationByStationId: jest.fn(),
       createOrUpdateConnector: jest.fn(),
+      recordOcpp16ConnectorStatus: jest.fn(),
     } as unknown as jest.Mocked<ILocationRepository>;
 
     statusNotificationService = new StatusNotificationService(
@@ -165,7 +166,25 @@ describe('StatusNotificationService', () => {
       );
 
       expect(locationRepository.addStatusNotificationToChargingStation).toHaveBeenCalled();
-      expect(locationRepository.createOrUpdateConnector).toHaveBeenCalled();
+      expect(locationRepository.recordOcpp16ConnectorStatus).toHaveBeenCalledWith(
+        DEFAULT_TENANT_ID,
+        expect.objectContaining({ stationId: MOCK_STATION_ID }),
+        false,
+      );
+    });
+
+    it('records connector zero only as a station notification', async () => {
+      locationRepository.readChargingStationByStationId.mockResolvedValue(aChargingStation());
+      await statusNotificationService.processOcpp16StatusNotification(
+        DEFAULT_TENANT_ID,
+        MOCK_STATION_ID,
+        aOcpp16StatusNotificationRequest((r) => {
+          r.connectorId = 0;
+        }),
+        true,
+      );
+      expect(locationRepository.addStatusNotificationToChargingStation).toHaveBeenCalledTimes(1);
+      expect(locationRepository.recordOcpp16ConnectorStatus).not.toHaveBeenCalled();
     });
 
     it('should not save StatusNotification or connector when Charging Station does not exist', async () => {

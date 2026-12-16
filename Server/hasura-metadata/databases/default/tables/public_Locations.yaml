@@ -20,6 +20,13 @@ array_relationships:
         table:
           name: TenantPartnerLocations
           schema: public
+  - name: TenantPartnerLocationVerifications
+    using:
+      foreign_key_constraint_on:
+        column: locationId
+        table:
+          name: TenantPartnerLocationVerifications
+          schema: public
   - name: Transactions
     using:
       foreign_key_constraint_on:

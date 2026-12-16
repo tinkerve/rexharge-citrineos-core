@@ -202,6 +202,27 @@ export interface ILocalAuthListRepository extends CrudRepository<LocalListVersio
   ): Promise<LocalListVersion>;
 }
 
+export interface StationCommandAddress {
+  expectedLocationId?: number;
+  expectedEvseUid?: string;
+  expectedStationWide?: boolean;
+  expectedConnectorRowId?: number;
+  expectedTenantPartnerId?: number;
+}
+
+export interface StationCommand {
+  id: string;
+  stationId: string;
+  tenantId: number;
+  protocol: string;
+  action: string;
+  physicalConnectorId?: number;
+  physicalEvseId?: number;
+  remoteStartId?: number;
+  idTag?: string;
+  expected?: StationCommandAddress;
+}
+
 export interface ILocationRepository extends CrudRepository<Location> {
   readLocationById: (tenantId: number, id: number) => Promise<Location | undefined>;
   readChargingStationByStationId: (
@@ -224,7 +245,18 @@ export interface ILocationRepository extends CrudRepository<Location> {
     tenantId: number,
     chargingStation: ChargingStation,
   ): Promise<ChargingStation>;
-  createOrUpdateConnector(tenantId: number, connector: Connector): Promise<Connector | undefined>;
+  holdStationCommand(command: StationCommand): Promise<void>;
+  releaseStationCommand(tenantId: number, stationId: string, id: string): Promise<void>;
+  recordOcpp16ConnectorStatus(
+    tenantId: number,
+    connector: Connector,
+    allowDiscovery: boolean,
+  ): Promise<void>;
+  createOrUpdateConnector(
+    tenantId: number,
+    connector: Connector,
+    physicalEvseId?: number,
+  ): Promise<Connector | undefined>;
 }
 
 export interface ISecurityEventRepository extends CrudRepository<SecurityEvent> {

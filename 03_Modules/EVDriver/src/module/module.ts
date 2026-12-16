@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+import { randomUUID } from 'node:crypto';
 import {
   AbstractModule,
   AsHandler,
@@ -17,6 +18,7 @@ import {
   ICache,
   IMessage,
   IMessageContext,
+  IMessageConfirmation,
   IMessageHandler,
   IMessageSender,
   MessageOrigin,
@@ -43,6 +45,7 @@ import {
   VariableAttribute,
   IOCPPMessageRepository,
   ILocationRepository,
+  StationCommandAddress,
   Authorization,
 } from '@citrineos/data';
 import {
@@ -222,6 +225,52 @@ export class EVDriverModule extends AbstractModule {
 
   get localAuthListRepository(): ILocalAuthListRepository {
     return this._localAuthListRepository;
+  }
+
+  async sendStationCommand(
+    stationId: string,
+    tenantId: number,
+    protocol: OCPPVersion,
+    action: CallAction,
+    payload:
+      | OCPP1_6.RemoteStartTransactionRequest
+      | OCPP1_6.UnlockConnectorRequest
+      | OCPP2_0_1.RequestStartTransactionRequest
+      | OCPP2_0_1.UnlockConnectorRequest,
+    callbackUrl?: string,
+    expected?: StationCommandAddress,
+  ): Promise<IMessageConfirmation> {
+    const id = randomUUID();
+    try {
+      await this._locationRepository.holdStationCommand({
+        id,
+        stationId,
+        tenantId,
+        protocol,
+        action,
+        expected,
+        physicalConnectorId:
+          'connectorId' in payload ? payload.connectorId ?? undefined : undefined,
+        physicalEvseId: 'evseId' in payload ? payload.evseId ?? undefined : undefined,
+        remoteStartId: 'remoteStartId' in payload ? payload.remoteStartId : undefined,
+        idTag: 'idTag' in payload ? payload.idTag : undefined,
+      });
+    } catch {
+      return { success: false, payload: 'Could not reserve the current station assignment' };
+    }
+    // RabbitMQ backpressure can return false after accepting a message.
+    // Release immediately only when Core knows it never called the sender.
+    return this.sendCall(
+      stationId,
+      tenantId,
+      protocol,
+      action,
+      payload,
+      callbackUrl,
+      id,
+      MessageOrigin.ChargingStationManagementSystem,
+      () => this._locationRepository.releaseStationCommand(tenantId, stationId, id),
+    );
   }
 
   get deviceModelRepository(): IDeviceModelRepository {
@@ -549,6 +598,11 @@ export class EVDriverModule extends AbstractModule {
         } as OCPP2_0_1.GetChargingProfilesRequest,
       );
     } else {
+      await this._locationRepository.releaseStationCommand(
+        message.context.tenantId,
+        message.context.stationId,
+        message.context.correlationId,
+      );
       this._logger.error(`RequestStartTransaction failed: ${JSON.stringify(message.payload)}`);
     }
   }
@@ -629,6 +683,11 @@ export class EVDriverModule extends AbstractModule {
     props?: HandlerProperties,
   ): Promise<void> {
     this._logger.debug('UnlockConnectorResponse received:', message, props);
+    await this._locationRepository.releaseStationCommand(
+      message.context.tenantId,
+      message.context.stationId,
+      message.context.correlationId,
+    );
   }
 
   @AsHandler(OCPPVersion.OCPP2_0_1, OCPP2_0_1_CallAction.ClearCache)
@@ -823,6 +882,24 @@ export class EVDriverModule extends AbstractModule {
     props?: HandlerProperties,
   ): Promise<void> {
     this._logger.debug('RemoteStartTransactionResponse received:', message, props);
+    if (message.payload.status === OCPP1_6.RemoteStartTransactionResponseStatus.Rejected) {
+      await this._locationRepository.releaseStationCommand(
+        message.context.tenantId,
+        message.context.stationId,
+        message.context.correlationId,
+      );
+    }
+  }
+
+  @AsHandler(OCPPVersion.OCPP1_6, OCPP1_6_CallAction.UnlockConnector)
+  protected async _handleOcpp16UnlockConnector(
+    message: IMessage<OCPP1_6.UnlockConnectorResponse>,
+  ): Promise<void> {
+    await this._locationRepository.releaseStationCommand(
+      message.context.tenantId,
+      message.context.stationId,
+      message.context.correlationId,
+    );
   }
 
   private _updateAuthorizationFromDto(

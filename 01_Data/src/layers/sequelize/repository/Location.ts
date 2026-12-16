@@ -6,9 +6,11 @@ import { CrudRepository, OCPPVersion, BootstrapConfig } from '@citrineos/base';
 import { Sequelize } from 'sequelize-typescript';
 import { ILogObj, Logger } from 'tslog';
 import { ChargingStation, Connector, Location, SequelizeRepository, StatusNotification } from '..';
-import { type ILocationRepository } from '../../..';
-import { Op } from 'sequelize';
+import { type StationCommand, type ILocationRepository } from '../../..';
+import { Op, QueryTypes } from 'sequelize';
 import { LatestStatusNotification } from '../model/Location/LatestStatusNotification';
+
+import { hasCommandHolds, lockStationTopology } from './lockStationTopology';
 
 export class SequelizeLocationRepository
   extends SequelizeRepository<Location>
@@ -69,7 +71,9 @@ export class SequelizeLocationRepository
     tenantId: number,
     stationId: string,
   ): Promise<ChargingStation | undefined> {
-    return await this.chargingStation.readByKey(tenantId, stationId);
+    return this.chargingStation.readOnlyOneByQuery(tenantId, {
+      where: { tenantId, id: stationId },
+    });
   }
 
   async setChargingStationIsOnlineAndOCPPVersion(
@@ -270,12 +274,192 @@ export class SequelizeLocationRepository
     }
   }
 
+  async holdStationCommand(command: StationCommand): Promise<void> {
+    const { tenantId, stationId, expected } = command;
+    await this.s.transaction(async (transaction) => {
+      await lockStationTopology(this.s, transaction, tenantId, stationId);
+      if (!(await hasCommandHolds(this.s, transaction))) {
+        if (expected) throw new Error('Partner assignment guards are not installed');
+        return;
+      }
+      if (expected) {
+        const wide = expected.expectedStationWide === true;
+        if (
+          expected.expectedLocationId == null ||
+          !expected.expectedEvseUid ||
+          (wide
+            ? expected.expectedConnectorRowId != null ||
+              command.physicalConnectorId != null ||
+              command.protocol !== OCPPVersion.OCPP1_6 ||
+              command.action !== 'RemoteStartTransaction'
+            : expected.expectedConnectorRowId == null) ||
+          expected.expectedTenantPartnerId == null
+        ) {
+          throw new Error('Incomplete expected station assignment');
+        }
+        const rows = await this.s.query<{
+          connectorId: number;
+          evseTypeId: number;
+          evseTypeConnectorId: number;
+          plugs: string;
+        }>(
+          `
+          SELECT c."connectorId",e."evseTypeId",c."evseTypeConnectorId",
+            (SELECT count(*) FROM "Connectors" sibling WHERE sibling."evseId"=e.id AND sibling."tenantId"=s."tenantId"
+              AND sibling."stationId"=s.id) AS plugs
+          FROM "ChargingStations" s JOIN "Locations" l ON s."locationId"=l.id AND l."tenantId"=s."tenantId"
+          JOIN "Evses" e ON e."stationId"=s.id AND e."tenantId"=s."tenantId" AND e.removed IS NOT TRUE
+          JOIN "Connectors" c ON c."evseId"=e.id AND c."stationId"=s.id AND c."tenantId"=s."tenantId"
+          CROSS JOIN LATERAL (
+            SELECT s.protocol='ocpp1.6'
+              AND NOT EXISTS (SELECT FROM "Evses" other WHERE other."stationId"=s.id
+                AND other.removed IS NOT TRUE AND other.id<>e.id)
+              AND (SELECT count(*)>1 AND bool_and(other."tenantId"=s."tenantId"
+                AND other."evseId" IS NOT DISTINCT FROM e.id AND other."connectorId">0)
+                FROM "Connectors" other WHERE other."stationId"=s.id)
+              AND NOT EXISTS (SELECT FROM "StationConnectorDiscoveries" d
+                WHERE d."stationId"=s.id AND d."tenantId"=s."tenantId") AS allowed
+          ) shared
+          WHERE s."tenantId"=$1 AND s.id=$2 AND l.id=$3 AND (s.id || '::' || e.id)=$4
+            AND ($8 OR c.id=$5) AND c."connectorId">0
+            AND s."isOnline" IS TRUE AND s.protocol=$7
+            AND ($9 OR c.status NOT IN ('Faulted','Unavailable','Unknown'))
+            AND (NOT $8 OR (shared.allowed AND c.status IN ('Available','Preparing')))
+            AND EXISTS
+              (SELECT FROM "TenantPartnerLocations" a JOIN "TenantPartners" p ON p.id=a."tenantPartnerId"
+               WHERE a."locationId"=l.id AND p.id=$6 AND p."tenantId"=s."tenantId")`,
+          {
+            bind: [
+              tenantId,
+              stationId,
+              expected.expectedLocationId,
+              expected.expectedEvseUid,
+              expected.expectedConnectorRowId ?? null,
+              expected.expectedTenantPartnerId,
+              command.protocol,
+              wide,
+              command.action === 'UnlockConnector',
+            ],
+            transaction,
+            type: QueryTypes.SELECT,
+          },
+        );
+        const outlet = rows[0];
+        const matches =
+          outlet &&
+          (command.protocol === OCPPVersion.OCPP1_6
+            ? wide || command.physicalConnectorId === outlet.connectorId
+            : command.physicalEvseId === outlet.evseTypeId &&
+              (command.action === 'UnlockConnector'
+                ? command.physicalConnectorId === outlet.evseTypeConnectorId
+                : Number(outlet.plugs) === 1));
+        if (!matches) throw new Error('Station assignment is unavailable or has changed');
+      }
+      await this.s.query(
+        `INSERT INTO "StationCommandHolds" (id,"tenantId","stationId",protocol,action,
+        "physicalConnectorId","remoteStartId","tokenFingerprint") VALUES ($1,$2,$3,$4,$5,$6,$7,
+          encode(sha256(convert_to($1::text || $8::text,'UTF8')),'hex'))`,
+        {
+          bind: [
+            command.id,
+            tenantId,
+            stationId,
+            command.protocol,
+            command.action,
+            command.physicalConnectorId ?? null,
+            command.remoteStartId ?? null,
+            command.idTag ?? null,
+          ],
+          transaction,
+        },
+      );
+    });
+  }
+
+  async releaseStationCommand(tenantId: number, stationId: string, id: string): Promise<void> {
+    if (!(await hasCommandHolds(this.s))) return;
+    await this.s.query(
+      'DELETE FROM "StationCommandHolds" WHERE "tenantId"=$1 AND "stationId"=$2 AND id=$3',
+      { bind: [tenantId, stationId, id] },
+    );
+  }
+
+  async recordOcpp16ConnectorStatus(
+    tenantId: number,
+    connector: Connector,
+    allowDiscovery: boolean,
+  ): Promise<void> {
+    const { stationId, connectorId } = connector;
+    if (!Number.isInteger(connectorId) || connectorId <= 0) return;
+    if (!(await hasCommandHolds(this.s))) {
+      await this.createOrUpdateConnector(tenantId, connector);
+      return;
+    }
+    await this.s.transaction(async (transaction) => {
+      await lockStationTopology(this.s, transaction, tenantId, stationId);
+      const existing = await this.connector.readOnlyOneByQuery(tenantId, {
+        where: { tenantId, stationId, connectorId },
+        transaction,
+      });
+      if (existing) {
+        await this.connector.updateAllByQuery(tenantId, connector, {
+          where: { id: existing.id, tenantId, stationId },
+          transaction,
+        });
+      } else if (allowDiscovery) {
+        await this.s.query(
+          `INSERT INTO "StationConnectorDiscoveries" ("tenantId","stationId","connectorId")
+          SELECT "tenantId",id,$3 FROM "ChargingStations" WHERE "tenantId"=$1 AND id=$2
+          ON CONFLICT ("tenantId","stationId","connectorId") DO UPDATE SET "lastSeenAt"=clock_timestamp()`,
+          { bind: [tenantId, stationId, connectorId], transaction },
+        );
+      }
+    });
+  }
+
   async createOrUpdateConnector(
     tenantId: number,
     connector: Connector,
+    physicalEvseId?: number,
   ): Promise<Connector | undefined> {
     let result;
     await this.s.transaction(async (sequelizeTransaction) => {
+      if (physicalEvseId !== undefined) {
+        await lockStationTopology(this.s, sequelizeTransaction, tenantId, connector.stationId);
+        // 2.0.1 connector numbers restart at each EVSE. Never overwrite the
+        // station-wide 1.6 address with an EVSE-local number.
+        const evses = await this.s.query<{ id: number; evseTypeId: number }>(
+          'SELECT id,"evseTypeId" FROM "Evses" WHERE "tenantId"=$1 AND "stationId"=$2 AND removed IS NOT TRUE',
+          {
+            bind: [tenantId, connector.stationId],
+            transaction: sequelizeTransaction,
+            type: QueryTypes.SELECT,
+          },
+        );
+        if (evses.length) {
+          const matches = evses.filter((evse) => evse.evseTypeId === physicalEvseId);
+          if (matches.length !== 1) return;
+          const existing = await this.connector.readOnlyOneByQuery(tenantId, {
+            where: {
+              tenantId,
+              stationId: connector.stationId,
+              evseId: matches[0].id,
+              evseTypeConnectorId: connector.connectorId,
+            },
+            transaction: sequelizeTransaction,
+          });
+          if (!existing) return;
+          [result] = await this.connector.updateAllByQuery(
+            tenantId,
+            { status: connector.status, timestamp: connector.timestamp },
+            {
+              where: { tenantId, stationId: connector.stationId, id: existing.id },
+              transaction: sequelizeTransaction,
+            },
+          );
+          return;
+        }
+      }
       const [savedConnector, connectorCreated] = await this.connector.readOrCreateByQuery(
         tenantId,
         {

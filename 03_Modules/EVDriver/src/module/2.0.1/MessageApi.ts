@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+import { StationCommandAddress } from '@citrineos/data';
+import { stationCommandAddressQuery } from '../StationCommandAddress';
 import { FastifyInstance } from 'fastify';
 import { ILogObj, Logger } from 'tslog';
 import { IEVDriverModuleApi } from '../interface';
@@ -37,12 +39,14 @@ export class EVDriverOcpp201Api
   @AsMessageEndpoint(
     OCPP2_0_1_CallAction.RequestStartTransaction,
     OCPP2_0_1.RequestStartTransactionRequestSchema,
+    stationCommandAddressQuery,
   )
   async requestStartTransaction(
     identifier: string[],
     request: OCPP2_0_1.RequestStartTransactionRequest,
     callbackUrl?: string,
     tenantId: number = DEFAULT_TENANT_ID,
+    expected?: StationCommandAddress,
   ): Promise<IMessageConfirmation[]> {
     const results: IMessageConfirmation[] = [];
 
@@ -116,16 +120,17 @@ export class EVDriverOcpp201Api
 
       // Send the call to the station
       try {
-        const confirmation = await this._module.sendCall(
+        const confirmation = await this._module.sendStationCommand(
           i,
           tenantId,
           OCPPVersion.OCPP2_0_1,
           OCPP2_0_1_CallAction.RequestStartTransaction,
           request,
           callbackUrl,
+          expected,
         );
 
-        if (payloadMessage) {
+        if (confirmation.success && payloadMessage) {
           // We have a valid confirmation, plus a warning message
           results.push({
             success: true,
@@ -280,21 +285,27 @@ export class EVDriverOcpp201Api
     return results;
   }
 
-  @AsMessageEndpoint(OCPP2_0_1_CallAction.UnlockConnector, OCPP2_0_1.UnlockConnectorRequestSchema)
+  @AsMessageEndpoint(
+    OCPP2_0_1_CallAction.UnlockConnector,
+    OCPP2_0_1.UnlockConnectorRequestSchema,
+    stationCommandAddressQuery,
+  )
   unlockConnector(
     identifier: string[],
     request: OCPP2_0_1.UnlockConnectorRequest,
     callbackUrl?: string,
     tenantId: number = DEFAULT_TENANT_ID,
+    expected?: StationCommandAddress,
   ): Promise<IMessageConfirmation[]> {
     const results = identifier.map((id) =>
-      this._module.sendCall(
+      this._module.sendStationCommand(
         id,
         tenantId,
         OCPPVersion.OCPP2_0_1,
         OCPP2_0_1_CallAction.UnlockConnector,
         request,
         callbackUrl,
+        expected,
       ),
     );
     return Promise.all(results);

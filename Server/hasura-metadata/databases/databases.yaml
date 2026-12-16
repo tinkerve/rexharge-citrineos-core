@@ -12,3 +12,19 @@
         retries: 1
       use_prepared_statements: true
   tables: "!include default/tables/tables.yaml"
+  functions:
+    - function:
+        schema: public
+        name: queue_changed_partner_location
+      configuration:
+        exposed_as: mutation
+    - function:
+        schema: public
+        name: lock_station_topology
+      configuration:
+        exposed_as: mutation
+    - function:
+        schema: public
+        name: check_station_topology
+      configuration:
+        exposed_as: mutation

@@ -215,6 +215,7 @@ export abstract class AbstractModule implements IModule {
    * @param {string} [callbackUrl] - The callback URL for the call.
    * @param {string} [correlationId] - The correlation ID of the call.
    * @param {MessageOrigin} [origin] - The origin of the call.
+   * @param onNotRouted - Called when no compatible connection exists, before dispatch.
    * @return {Promise<IMessageConfirmation>} A promise that resolves to the message confirmation.
    */
   public async sendCall(
@@ -226,6 +227,7 @@ export abstract class AbstractModule implements IModule {
     callbackUrl?: string,
     correlationId?: string,
     origin: MessageOrigin = MessageOrigin.ChargingStationManagementSystem,
+    onNotRouted?: () => Promise<void>,
   ): Promise<IMessageConfirmation> {
     const identifier = createIdentifier(tenantId, stationId);
     const _correlationId: string = correlationId === undefined ? uuidv4() : correlationId;
@@ -251,40 +253,44 @@ export abstract class AbstractModule implements IModule {
         })
         .catch((error) => this._logger.error('Error setting cache: ', error));
     }
-    // TODO: Future - Compound key with tenantId
-    return this._cache.get<string>(identifier, CacheNamespace.Connections).then((connection) => {
-      if (connection) {
-        const websocketConnection: IWebsocketConnection = JSON.parse(connection);
-        if (websocketConnection.protocol !== protocol) {
-          this._logger.error(
-            `Failed sending call. Requested protocol: '${protocol}', connection protocol: '${websocketConnection.protocol}' for identifier: `,
-            identifier,
-          );
-          return Promise.resolve({
-            success: false,
-            payload: `Requested protocol: '${protocol}', connection protocol: '${websocketConnection.protocol}' for identifier: '${identifier}'`,
-          });
-        }
-        return this._sender.sendRequest(
-          RequestBuilder.buildCall(
-            stationId,
-            _correlationId,
-            tenantId,
-            action,
-            payload,
-            this._eventGroup,
-            origin,
-            protocol,
-          ),
-        );
-      } else {
-        this._logger.error('Failed sending call. No connection found for identifier: ', identifier);
-        return Promise.resolve({
-          success: false,
-          payload: 'No connection found for identifier: ' + identifier,
-        });
-      }
-    });
+    let connection: IWebsocketConnection | undefined;
+    try {
+      const cached = await this._cache.get<string>(identifier, CacheNamespace.Connections);
+      if (cached) connection = JSON.parse(cached);
+    } catch (error) {
+      if (!onNotRouted) throw error;
+      await onNotRouted();
+      this._logger.error('Could not resolve connection for identifier: ', identifier);
+      return { success: false, payload: 'Could not resolve station connection' };
+    }
+    if (!connection) {
+      if (onNotRouted) await onNotRouted();
+      this._logger.error('Failed sending call. No connection found for identifier: ', identifier);
+      return { success: false, payload: 'No connection found for identifier: ' + identifier };
+    }
+    if (connection.protocol !== protocol) {
+      if (onNotRouted) await onNotRouted();
+      this._logger.error(
+        `Failed sending call. Requested protocol: '${protocol}', connection protocol: '${connection.protocol}' for identifier: `,
+        identifier,
+      );
+      return Promise.resolve({
+        success: false,
+        payload: `Requested protocol: '${protocol}', connection protocol: '${connection.protocol}' for identifier: '${identifier}'`,
+      });
+    }
+    return this._sender.sendRequest(
+      RequestBuilder.buildCall(
+        stationId,
+        _correlationId,
+        tenantId,
+        action,
+        payload,
+        this._eventGroup,
+        origin,
+        protocol,
+      ),
+    );
   }
 
   /**

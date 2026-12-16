@@ -32,6 +32,8 @@ import { SequelizeChargingStationSequenceRepository } from './ChargingStationSeq
 import { Authorization } from '../model/Authorization';
 import { Tariff } from '../model';
 
+import { consumeRemoteStart, lockStationTopology } from './lockStationTopology';
+
 export class SequelizeTransactionEventRepository
   extends SequelizeRepository<TransactionEvent>
   implements ITransactionEventRepository
@@ -135,10 +137,25 @@ export class SequelizeTransactionEventRepository
     stationId: string,
   ): Promise<Transaction> {
     return await this.s.transaction(async (sequelizeTransaction) => {
+      await lockStationTopology(this.s, sequelizeTransaction, tenantId, stationId);
+      if (
+        value.eventType === OCPP2_0_1.TransactionEventEnumType.Started &&
+        value.transactionInfo.remoteStartId != null
+      ) {
+        await consumeRemoteStart(
+          this.s,
+          sequelizeTransaction,
+          tenantId,
+          stationId,
+          value.timestamp,
+          { remoteStartId: value.transactionInfo.remoteStartId },
+        );
+      }
       let finalTransaction: Transaction;
       let created = false;
       const existingTransaction = await this.transaction.readOnlyOneByQuery(tenantId, {
         where: {
+          tenantId,
           stationId,
           transactionId: value.transactionInfo.transactionId,
         },
@@ -149,6 +166,7 @@ export class SequelizeTransactionEventRepository
         let evseId = existingTransaction.evseId;
         if (!evseId && value.evse) {
           const [evse] = await this.evse.readOrCreateByQuery(tenantId, {
+            transaction: sequelizeTransaction,
             where: {
               tenantId,
               stationId,
@@ -161,6 +179,7 @@ export class SequelizeTransactionEventRepository
         let tariffId = existingTransaction.tariffId;
         if (!connectorId && value.evse?.connectorId) {
           const [evse] = await this.evse.readOrCreateByQuery(tenantId, {
+            transaction: sequelizeTransaction,
             where: {
               tenantId,
               stationId,
@@ -168,6 +187,7 @@ export class SequelizeTransactionEventRepository
             },
           });
           const [connector] = await this.connector.readOrCreateByQuery(tenantId, {
+            transaction: sequelizeTransaction,
             where: {
               tenantId,
               stationId,
@@ -228,6 +248,7 @@ export class SequelizeTransactionEventRepository
 
         if (value.evse) {
           const [evse] = await this.evse.readOrCreateByQuery(tenantId, {
+            transaction: sequelizeTransaction,
             where: {
               tenantId,
               stationId,
@@ -237,6 +258,7 @@ export class SequelizeTransactionEventRepository
           newTransaction.evseId = evse.id;
           if (value.evse?.connectorId) {
             const [connector] = await this.connector.readOrCreateByQuery(tenantId, {
+              transaction: sequelizeTransaction,
               where: {
                 tenantId,
                 stationId,
@@ -268,7 +290,10 @@ export class SequelizeTransactionEventRepository
           }
         }
 
-        const chargingStation = await this.station.readByKey(tenantId, stationId);
+        const chargingStation = await this.station.readOnlyOneByQuery(tenantId, {
+          where: { tenantId, id: stationId },
+          transaction: sequelizeTransaction,
+        });
         if (!chargingStation) {
           this.logger.error(`Charging station with stationId ${stationId} does not exist.`);
         } else {
@@ -663,6 +688,7 @@ export class SequelizeTransactionEventRepository
     stationId: string,
   ): Promise<Transaction> {
     return await this.s.transaction(async (sequelizeTransaction) => {
+      await lockStationTopology(this.s, sequelizeTransaction, tenantId, stationId);
       // Build StartTransaction event
       let event = StartTransaction.build({
         tenantId,
@@ -673,11 +699,12 @@ export class SequelizeTransactionEventRepository
       // Associate Connector with StartTransaction
       const connector = await this.connector.readOnlyOneByQuery(tenantId, {
         where: {
+          tenantId,
           connectorId: request.connectorId,
           stationId,
         },
         include: [Tariff],
-        sequelizeTransaction,
+        transaction: sequelizeTransaction,
       });
       if (!connector) {
         this.logger.error(`Unable to find connector ${request.connectorId}.`);
@@ -717,7 +744,10 @@ export class SequelizeTransactionEventRepository
         startTime: request.timestamp,
       });
 
-      const chargingStation = await this.station.readByKey(tenantId, stationId);
+      const chargingStation = await this.station.readOnlyOneByQuery(tenantId, {
+        where: { tenantId, id: stationId },
+        transaction: sequelizeTransaction,
+      });
       if (!chargingStation) {
         this.logger.error(`Charging station with stationId ${stationId} does not exist.`);
       } else {
@@ -731,6 +761,15 @@ export class SequelizeTransactionEventRepository
       }
 
       newTransaction = await newTransaction.save({ transaction: sequelizeTransaction });
+
+      await consumeRemoteStart(
+        this.s,
+        sequelizeTransaction,
+        tenantId,
+        stationId,
+        request.timestamp,
+        request,
+      );
 
       // Store StartTransaction in db
       event.transactionDatabaseId = newTransaction.id;

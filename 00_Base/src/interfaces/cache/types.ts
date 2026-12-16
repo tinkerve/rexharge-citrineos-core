@@ -37,6 +37,7 @@ export const getStationIdFromIdentifier = (identifier: string): string => {
  * Is stringified from JSON when stored in the cache
  */
 export interface IWebsocketConnection {
+  allowUnknownChargingStations?: boolean;
   id: string;
   protocol: string;
 }

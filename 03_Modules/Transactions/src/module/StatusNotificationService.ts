@@ -73,7 +73,11 @@ export class StatusNotificationService {
           ? statusNotificationRequest.timestamp
           : new Date().toISOString(),
       } as Connector;
-      await this._locationRepository.createOrUpdateConnector(tenantId, connector);
+      await this._locationRepository.createOrUpdateConnector(
+        tenantId,
+        connector,
+        statusNotificationRequest.evseId,
+      );
 
       const component = await this._componentRepository.readOnlyOneByQuery(tenantId, {
         where: {
@@ -129,6 +133,7 @@ export class StatusNotificationService {
     tenantId: number,
     stationId: string,
     statusNotificationRequest: OCPP1_6.StatusNotificationRequest,
+    allowDiscovery = false,
   ) {
     const chargingStation = await this._locationRepository.readChargingStationByStationId(
       tenantId,
@@ -146,6 +151,8 @@ export class StatusNotificationService {
         stationId,
         statusNotification,
       );
+
+      if (statusNotificationRequest.connectorId <= 0) return;
 
       const connector = {
         tenantId,
@@ -166,7 +173,11 @@ export class StatusNotificationService {
         vendorErrorCode: statusNotificationRequest.vendorErrorCode,
       } as Connector;
 
-      await this._locationRepository.createOrUpdateConnector(tenantId, connector);
+      await this._locationRepository.recordOcpp16ConnectorStatus(
+        tenantId,
+        connector,
+        allowDiscovery,
+      );
     } else {
       this._logger.warn(
         `Charging station ${stationId} not found. Status notification cannot be associated with a charging station.`,

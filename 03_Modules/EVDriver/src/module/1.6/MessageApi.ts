@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+import { StationCommandAddress } from '@citrineos/data';
+import { stationCommandAddressQuery } from '../StationCommandAddress';
 import { FastifyInstance } from 'fastify';
 import { ILogObj, Logger } from 'tslog';
 import { IEVDriverModuleApi } from '../interface';
@@ -35,21 +37,24 @@ export class EVDriverOcpp16Api
   @AsMessageEndpoint(
     OCPP1_6_CallAction.RemoteStartTransaction,
     OCPP1_6.RemoteStartTransactionRequestSchema,
+    stationCommandAddressQuery,
   )
   async remoteStartTransaction(
     identifier: string[],
     request: OCPP1_6.RemoteStartTransactionRequest,
     callbackUrl?: string,
     tenantId: number = DEFAULT_TENANT_ID,
+    expected?: StationCommandAddress,
   ): Promise<IMessageConfirmation[]> {
     const results = identifier.map((id) =>
-      this._module.sendCall(
+      this._module.sendStationCommand(
         id,
         tenantId,
         OCPPVersion.OCPP1_6,
         OCPP1_6_CallAction.RemoteStartTransaction,
         request,
         callbackUrl,
+        expected,
       ),
     );
     return Promise.all(results);
@@ -78,21 +83,27 @@ export class EVDriverOcpp16Api
     return Promise.all(results);
   }
 
-  @AsMessageEndpoint(OCPP1_6_CallAction.UnlockConnector, OCPP1_6.UnlockConnectorRequestSchema)
+  @AsMessageEndpoint(
+    OCPP1_6_CallAction.UnlockConnector,
+    OCPP1_6.UnlockConnectorRequestSchema,
+    stationCommandAddressQuery,
+  )
   async unlockConnector(
     identifier: string[],
     request: OCPP1_6.UnlockConnectorRequest,
     callbackUrl?: string,
     tenantId: number = DEFAULT_TENANT_ID,
+    expected?: StationCommandAddress,
   ): Promise<IMessageConfirmation[]> {
     const results = identifier.map((id) =>
-      this._module.sendCall(
+      this._module.sendStationCommand(
         id,
         tenantId,
         OCPPVersion.OCPP1_6,
         OCPP1_6_CallAction.UnlockConnector,
         request,
         callbackUrl,
+        expected,
       ),
     );
     return Promise.all(results);

@@ -8,6 +8,9 @@ import {
   AuthorizationStatusType,
   BootstrapConfig,
   CallAction,
+  CacheNamespace,
+  createIdentifier,
+  IWebsocketConnection,
   CrudRepository,
   ErrorCode,
   EventGroup,
@@ -552,10 +555,30 @@ export class TransactionsModule extends AbstractModule {
   ): Promise<void> {
     this._logger.debug('StatusNotification request received:', message, props);
 
+    let allowDiscovery = false;
+    if (message.payload.connectorId > 0) {
+      try {
+        const connection = await this._cache.get<string>(
+          createIdentifier(message.context.tenantId, message.context.stationId),
+          CacheNamespace.Connections,
+        );
+        const live: IWebsocketConnection | undefined = connection
+          ? JSON.parse(connection)
+          : undefined;
+        allowDiscovery =
+          live?.protocol === OCPPVersion.OCPP1_6 && live.allowUnknownChargingStations === true;
+      } catch (error) {
+        this._logger.warn(
+          'Could not determine commissioning permission for status notification',
+          error,
+        );
+      }
+    }
     await this._statusNotificationService.processOcpp16StatusNotification(
       message.context.tenantId,
       message.context.stationId,
       message.payload,
+      allowDiscovery,
     );
 
     // Create response

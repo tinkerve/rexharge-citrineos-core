@@ -381,6 +381,7 @@ export class WebsocketNetworkConnection {
 
       // Register client
       const websocketConnection: IWebsocketConnection = {
+        allowUnknownChargingStations: websocketServerConfig.allowUnknownChargingStations === true,
         id: websocketServerConfig.id,
         protocol: ws.protocol,
       };
