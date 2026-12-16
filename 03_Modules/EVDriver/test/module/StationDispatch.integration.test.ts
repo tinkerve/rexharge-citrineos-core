@@ -35,8 +35,8 @@ const database = process.env.REX107_TEST_DB;
     });
     await db.query(`INSERT INTO "ChargingStations" VALUES ('dispatch',1,16,'ocpp1.6');
       INSERT INTO "Evses" VALUES (901,1,'dispatch',11,'MY*REX*D1',false),(902,1,'dispatch',22,'MY*REX*D2',false);
-      INSERT INTO "Connectors"(id,"tenantId","stationId","evseId","connectorId","evseTypeConnectorId")
-        VALUES (911,1,'dispatch',901,1,1),(912,1,'dispatch',902,2,1)`);
+      INSERT INTO "Connectors"(id,"tenantId","stationId","evseId","connectorId","evseTypeConnectorId",status)
+        VALUES (911,1,'dispatch',901,1,1,'Available'),(912,1,'dispatch',902,2,1,'Available')`);
     Object.assign(driver, {
       _config: { modules: { evdriver: { endpointPrefix: 'evdriver' } }, util: {} },
       _locationRepository: new sequelize.SequelizeLocationRepository(

@@ -12,6 +12,7 @@ import migration = require('../../../migrations/20261215000000-create-tenant-par
 import work = require('../../../migrations/20261215000001-partner-verification-work');
 
 import changes = require('../../../migrations/20261215000002-queue-partner-mapping-changes');
+import connectorStatus = require('../../../migrations/20261216000000-add-unknown-connector-status');
 import guards = require('../../../migrations/20261215000003-station-topology-guards');
 import {
   consumeRemoteStart,
@@ -57,10 +58,21 @@ const database = process.env.REX107_TEST_DB;
       { timestamps: false, tableName: 'Connectors' },
     );
     await db.query(readFileSync(resolve(__dirname, 'partner-verification-fixture.sql'), 'utf8'));
+    // Match the original Core schema. The shared fixture uses text for status.
+    await db.query(`
+      CREATE TYPE "enum_Connectors_status" AS ENUM (
+        'Available', 'Preparing', 'Charging', 'SuspendedEVSE', 'SuspendedEV',
+        'Finishing', 'Reserved', 'Unavailable', 'Faulted'
+      );
+      ALTER TABLE "Connectors" ALTER COLUMN status DROP DEFAULT;
+      ALTER TABLE "Connectors" ALTER COLUMN status TYPE "enum_Connectors_status"
+        USING status::"enum_Connectors_status";
+    `);
     await migration.up(db.getQueryInterface());
     await work.up(db.getQueryInterface());
     await changes.up(db.getQueryInterface());
     await guards.up(db.getQueryInterface());
+    await connectorStatus.up(db.getQueryInterface());
   });
   const preview = async (station: string) => {
     const [row] = await db.query<{ snapshot: object }>(
@@ -113,8 +125,29 @@ const database = process.env.REX107_TEST_DB;
       { bind: [id, rev], type: QueryTypes.SELECT },
     );
 
+  it('accepts Unknown for new outlets without changing existing connector statuses', async () => {
+    const transaction = await db.transaction();
+    try {
+      const rows = await db.query(
+        `INSERT INTO "Connectors" ("tenantId","stationId","evseId","connectorId","evseTypeConnectorId",status)
+         VALUES (1,'adjacent',38,7,7,'Unknown') RETURNING status`,
+        { type: QueryTypes.SELECT, transaction },
+      );
+      expect(rows).toEqual([{ status: 'Unknown' }]);
+      expect(
+        await db.query('SELECT status FROM "Connectors" WHERE id=48', {
+          type: QueryTypes.SELECT,
+          transaction,
+        }),
+      ).toEqual([{ status: 'Available' }]);
+    } finally {
+      await transaction.rollback();
+    }
+  });
+
   it('rolls down and back up with parent data intact and accepts a fresh request', async () => {
     await enqueue();
+    await connectorStatus.down();
     await guards.down(db.getQueryInterface());
     await changes.down(db.getQueryInterface());
     await work.down(db.getQueryInterface());
@@ -126,6 +159,7 @@ const database = process.env.REX107_TEST_DB;
     await work.up(db.getQueryInterface());
     await changes.up(db.getQueryInterface());
     await guards.up(db.getQueryInterface());
+    await connectorStatus.up(db.getQueryInterface());
     expect(await db.query(`SELECT * FROM ${table}`, { type: QueryTypes.SELECT })).toEqual([]);
     expect(await enqueue()).toHaveLength(1);
   });
