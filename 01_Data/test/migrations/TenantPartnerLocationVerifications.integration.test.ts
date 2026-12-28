@@ -14,6 +14,7 @@ import work = require('../../../migrations/20261215000001-partner-verification-w
 import changes = require('../../../migrations/20261215000002-queue-partner-mapping-changes');
 import connectorStatus = require('../../../migrations/20261216000000-add-unknown-connector-status');
 import guards = require('../../../migrations/20261215000003-station-topology-guards');
+import fullSplit = require('../../../migrations/20261228000000-station-topology-full-split');
 import {
   consumeRemoteStart,
   lockStationTopology,
@@ -34,6 +35,7 @@ const database = process.env.REX107_TEST_DB;
 // Only the disposable runner supplies the generated credentials and loopback ports.
 (database ? describe : describe.skip)('partner verification on PostgreSQL', () => {
   let db: Sequelize;
+  let previousDefinition: string;
   beforeAll(async () => {
     if (!database || !/^verification_[a-f0-9]{32}$/.test(database))
       throw Error('Expected disposable database');
@@ -73,7 +75,17 @@ const database = process.env.REX107_TEST_DB;
     await changes.up(db.getQueryInterface());
     await guards.up(db.getQueryInterface());
     await connectorStatus.up(db.getQueryInterface());
+    previousDefinition = (await topologyCheck()).definition;
+    await fullSplit.up(db.getQueryInterface());
   });
+  const topologyCheck = async () =>
+    (
+      await db.query<{ oid: number; definition: string }>(
+        `SELECT oid, pg_get_functiondef(oid) AS definition FROM pg_proc
+         WHERE proname='check_station_topology'`,
+        { type: QueryTypes.SELECT },
+      )
+    )[0];
   const preview = async (station: string) => {
     const [row] = await db.query<{ snapshot: object }>(
       'SELECT snapshot FROM "StationTopologySnapshots" WHERE "tenantId"=1 AND "stationId"=$1',
@@ -147,6 +159,7 @@ const database = process.env.REX107_TEST_DB;
 
   it('rolls down and back up with parent data intact and accepts a fresh request', async () => {
     await enqueue();
+    await fullSplit.down(db.getQueryInterface());
     await connectorStatus.down();
     await guards.down(db.getQueryInterface());
     await changes.down(db.getQueryInterface());
@@ -160,6 +173,7 @@ const database = process.env.REX107_TEST_DB;
     await changes.up(db.getQueryInterface());
     await guards.up(db.getQueryInterface());
     await connectorStatus.up(db.getQueryInterface());
+    await fullSplit.up(db.getQueryInterface());
     expect(await db.query(`SELECT * FROM ${table}`, { type: QueryTypes.SELECT })).toEqual([]);
     expect(await enqueue()).toHaveLength(1);
   });
@@ -798,6 +812,126 @@ const database = process.env.REX107_TEST_DB;
     expect(reviewMap(after, rollback, dropped).decision).toBe('HOLD');
     expect(restored.outlets).toEqual(before.outlets);
     expect(restored.history).toEqual(before.history);
+  });
+
+  describe('splitting a shared EVSE', () => {
+    // EVSE 801 holds the connectors. Each edit runs in its own rolled-back transaction.
+    const edit = async (
+      change: string,
+      {
+        mode = 'SIMULTANEOUS',
+        protocol = 'ocpp1.6',
+        connectors = [901, 902],
+      }: { mode?: string; protocol?: string; connectors?: number[] } = {},
+    ) => {
+      const transaction = await db.transaction();
+      try {
+        await db.query(
+          `INSERT INTO "ChargingStations"(id,"tenantId","locationId",protocol)
+             VALUES ('split',1,16,'${protocol}');
+           INSERT INTO "Evses" VALUES (801,1,'split',1,'MY*REX*S1',false);
+           ${connectors
+             .map(
+               (id, i) => `INSERT INTO "Connectors"
+                 (id,"tenantId","stationId","evseId","connectorId","evseTypeConnectorId")
+                 VALUES (${id},1,'split',801,${i + 1},${i + 1});`,
+             )
+             .join('')}`,
+          { transaction },
+        );
+        const [{ snapshot }] = await db.query<{ snapshot: object }>(
+          `SELECT snapshot FROM "StationTopologySnapshots" WHERE "tenantId"=1 AND "stationId"='split'`,
+          { type: QueryTypes.SELECT, transaction },
+        );
+        await guard('split', snapshot, transaction);
+        await db.query(change, { transaction });
+        await finish('split', mode, transaction);
+        return await db.query(
+          `SELECT c.id, e."evseId" FROM "Connectors" c JOIN "Evses" e ON e.id=c."evseId"
+           WHERE c."stationId"='split' ORDER BY c.id`,
+          { type: QueryTypes.SELECT, transaction },
+        );
+      } finally {
+        await transaction.rollback();
+      }
+    };
+    const newEvse = (n: number) =>
+      `INSERT INTO "Evses" VALUES (${800 + n},1,'split',${n},'MY*REX*S${n}',false);`;
+    const move = (connector: number, n: number, address = 1) =>
+      `UPDATE "Connectors" SET "evseId"=${800 + n},"evseTypeConnectorId"=${address} WHERE id=${connector};`;
+    const retireOld = `UPDATE "Evses" SET removed=true WHERE id=801;`;
+    const bothMoved = newEvse(2) + newEvse(3) + move(901, 2) + move(902, 3);
+    const firstOutlet = 'First outlet must retain its EVSE UID';
+
+    it('gives every connector a new EVSE when the old one is retired', async () => {
+      expect(await edit(bothMoved + retireOld)).toEqual([
+        { id: 901, evseId: 'MY*REX*S2' },
+        { id: 902, evseId: 'MY*REX*S3' },
+      ]);
+    });
+
+    it('accepts a connector added in the same split', async () => {
+      const added = `${newEvse(4)}INSERT INTO "Connectors"
+        (id,"tenantId","stationId","evseId","connectorId","evseTypeConnectorId")
+        VALUES (903,1,'split',804,3,1);`;
+      expect(await edit(bothMoved + retireOld + added)).toEqual([
+        { id: 901, evseId: 'MY*REX*S2' },
+        { id: 902, evseId: 'MY*REX*S3' },
+        { id: 903, evseId: 'MY*REX*S4' },
+      ]);
+    });
+
+    it('still accepts the previous gateway plan, where connector 1 keeps its EVSE', async () => {
+      expect(await edit(newEvse(2) + move(902, 2))).toEqual([
+        { id: 901, evseId: 'MY*REX*S1' },
+        { id: 902, evseId: 'MY*REX*S2' },
+      ]);
+    });
+
+    it('refuses to move the only connector of an EVSE', async () => {
+      await expect(
+        edit(newEvse(2) + move(901, 2) + retireOld, { connectors: [901] }),
+      ).rejects.toThrow(firstOutlet);
+    });
+
+    it('refuses when the old EVSE stays active', async () => {
+      await expect(edit(bothMoved)).rejects.toThrow(firstOutlet);
+    });
+
+    it('refuses when a connector is left on the old EVSE', async () => {
+      await expect(edit(newEvse(2) + move(901, 2) + retireOld)).rejects.toThrow(firstOutlet);
+    });
+
+    it('refuses a new shared EVSE for one vehicle at a time', async () => {
+      await expect(
+        edit(newEvse(2) + move(901, 2, 1) + move(902, 2, 2) + retireOld, {
+          mode: 'SINGLE_VEHICLE',
+        }),
+      ).rejects.toThrow(firstOutlet);
+    });
+
+    it('refuses a changed OCPP 2.0.1 address', async () => {
+      await expect(edit(bothMoved + retireOld, { protocol: 'ocpp2.0.1' })).rejects.toThrow(
+        'Existing OCPP 2.0.1 physical address changed',
+      );
+    });
+
+    it('restores the previous check on the way down and replaces it in place on the way up', async () => {
+      const current = await topologyCheck();
+      expect(current.definition).not.toBe(previousDefinition);
+      await fullSplit.down(db.getQueryInterface());
+      try {
+        expect(await topologyCheck()).toEqual({
+          oid: current.oid,
+          definition: previousDefinition,
+        });
+        await expect(edit(bothMoved + retireOld)).rejects.toThrow(firstOutlet);
+      } finally {
+        await fullSplit.up(db.getQueryInterface());
+      }
+      expect(await topologyCheck()).toEqual(current);
+      expect(await edit(bothMoved + retireOld)).toHaveLength(2);
+    });
   });
 
   (process.env.REX107_TEST_HASURA_PORT ? it : it.skip)(

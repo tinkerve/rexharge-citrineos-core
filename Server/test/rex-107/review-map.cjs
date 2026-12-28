@@ -98,11 +98,18 @@ function reviewMap(before, plan, after) {
     'Grouping differs from hardware mode',
   );
   const first = [...prior].sort((a, b) => a.physicalNumber - b.physicalNumber)[0];
-  if (first)
+  if (first) {
+    // Same exception as check_station_topology: a full split retires the shared EVSE.
+    const fullSplit =
+      plan.mode === 'SIMULTANEOUS' &&
+      prior.filter((o) => o.uid === first.uid).length > 1 &&
+      after.evses.some((e) => e.id === first.evseRow && e.stationId === station && e.removed);
     check(
-      plan.outlets.find((o) => o.connectorRow === first.connectorRow)?.uid === first.uid,
+      fullSplit ||
+        plan.outlets.find((o) => o.connectorRow === first.connectorRow)?.uid === first.uid,
       'First outlet lost its existing UID',
     );
+  }
   for (const snapshot of [before, after]) {
     check(snapshot.pendingCommand === false, 'Pending command or missing command evidence');
     check(
