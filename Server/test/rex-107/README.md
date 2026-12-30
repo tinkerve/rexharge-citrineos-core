@@ -34,9 +34,11 @@ MATCH establishes the local mapping comparison. Keep separate receiver read-back
 5. For a routing/configuration defect, hold command dispatch, confirm idle, re-preview against the current snapshot and apply the saved reverse assignment through the same guarded commit. Preserve connector rows and retire the newly introduced EVSE. After a full split, where every connector received a new EVSE, the saved reverse assignment is refused because the first connector may not return to its retired EVSE. Regroup all connectors on the first connector's current EVSE instead. Repeat the map check, historical reads, commands and receiver verification for the restored revision. Release the hold after evidence review.
 6. Require signed pilot evidence before the next batch. Re-inventory each station at its window, skip an already verified identical map, and record migrated, deferred and excluded stations with reasons. Stop on unresolved differences or routing/billing discrepancies. Staging and production execution require separate authorization.
 
-For an unresolved outbound command, retain its station hold across worker restarts. Core releases an unlock on its charger response, a rejected start on its response, and an accepted start when it records a matching new transaction. A delayed or ambiguous OCPP 1.6 start can require manual reconciliation. Inspect the command correlation, charger state and session history in the authorized environment before clearing a specific hold. Elapsed time alone cannot establish that a command was never delivered.
+For an unresolved outbound command, retain its station hold across worker restarts. Core releases an unlock on its charger response, a rejected start on its response, and an accepted start when it records a matching new transaction. The start may be up to one minute earlier than the hold, because the charger clock can run behind. One start releases every earlier attempt by the same driver on that connector. A hold older than 15 minutes stays in the table but no longer blocks a setup edit. An active or finalizing session still blocks it.
 
 ## Recovering an orphaned command hold
+
+This is needed only when an edit cannot wait for the 15-minute limit.
 
 Keep topology edits paused. With an authorized Sequelize connection, call
 `require('./Server/test/rex-107/recover-command.cjs')(db, tenantId, stationId)`

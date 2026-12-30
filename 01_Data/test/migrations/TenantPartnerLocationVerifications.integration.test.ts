@@ -15,6 +15,7 @@ import changes = require('../../../migrations/20261215000002-queue-partner-mappi
 import connectorStatus = require('../../../migrations/20261216000000-add-unknown-connector-status');
 import guards = require('../../../migrations/20261215000003-station-topology-guards');
 import fullSplit = require('../../../migrations/20261228000000-station-topology-full-split');
+import holdExpiry = require('../../../migrations/20261230000000-expire-station-command-holds');
 import {
   consumeRemoteStart,
   lockStationTopology,
@@ -77,6 +78,7 @@ const database = process.env.REX107_TEST_DB;
     await connectorStatus.up(db.getQueryInterface());
     previousDefinition = (await topologyCheck()).definition;
     await fullSplit.up(db.getQueryInterface());
+    await holdExpiry.up(db.getQueryInterface());
   });
   const topologyCheck = async () =>
     (
@@ -159,6 +161,7 @@ const database = process.env.REX107_TEST_DB;
 
   it('rolls down and back up with parent data intact and accepts a fresh request', async () => {
     await enqueue();
+    await holdExpiry.down(db.getQueryInterface());
     await fullSplit.down(db.getQueryInterface());
     await connectorStatus.down();
     await guards.down(db.getQueryInterface());
@@ -174,6 +177,7 @@ const database = process.env.REX107_TEST_DB;
     await guards.up(db.getQueryInterface());
     await connectorStatus.up(db.getQueryInterface());
     await fullSplit.up(db.getQueryInterface());
+    await holdExpiry.up(db.getQueryInterface());
     expect(await db.query(`SELECT * FROM ${table}`, { type: QueryTypes.SELECT })).toEqual([]);
     expect(await enqueue()).toHaveLength(1);
   });
@@ -667,6 +671,85 @@ const database = process.env.REX107_TEST_DB;
     );
     await repo.releaseStationCommand(1, stationId, unlock.id);
     await db.transaction((t) => guard(stationId, token, t));
+  });
+
+  describe('stale command holds', () => {
+    const stationId = '75250-001';
+    const requested = Date.parse('2026-12-26T01:19:12.197Z');
+    const hold = (over: { idTag?: string; connector?: number | null; at?: number } = {}) =>
+      db.query(
+        `INSERT INTO "StationCommandHolds"(id,"tenantId","stationId",protocol,action,"physicalConnectorId","tokenFingerprint","requestedAt")
+         VALUES ($1,1,$2,'ocpp1.6','RemoteStartTransaction',$3,encode(sha256(convert_to($1::text || $4::text,'UTF8')),'hex'),$5)`,
+        {
+          bind: [
+            randomUUID(),
+            stationId,
+            over.connector === undefined ? 1 : over.connector,
+            over.idTag ?? 'DRIVER',
+            new Date(over.at ?? requested).toISOString(),
+          ],
+        },
+      );
+    const started = (offset: number) =>
+      db.transaction((t) =>
+        consumeRemoteStart(db, t, 1, stationId, new Date(requested + offset).toISOString(), {
+          connectorId: 1,
+          idTag: 'DRIVER',
+        }),
+      );
+    const count = async () =>
+      (
+        await db.query('SELECT id FROM "StationCommandHolds" WHERE "stationId"=$1', {
+          bind: [stationId],
+          type: QueryTypes.SELECT,
+        })
+      ).length;
+    const clear = () => db.query('DELETE FROM "StationCommandHolds"');
+    beforeEach(clear);
+    afterEach(clear);
+
+    it('releases a start whose charger clock runs behind the server', async () => {
+      await hold();
+      await started(-1720);
+      expect(await count()).toBe(0);
+    });
+    it('keeps the hold when a much older offline start is replayed', async () => {
+      await hold();
+      await started(-61000);
+      expect(await count()).toBe(1);
+    });
+    it('releases every earlier attempt by the same driver on that connector', async () => {
+      await hold({ at: requested - 327000 });
+      await hold({ connector: null });
+      await hold();
+      await started(500);
+      expect(await count()).toBe(0);
+    });
+    it('keeps holds of other drivers and other connectors', async () => {
+      await hold({ idTag: 'OTHER' });
+      await hold({ connector: 2 });
+      await started(500);
+      expect(await count()).toBe(2);
+    });
+    it('stops blocking an edit 15 minutes after an unanswered command', async () => {
+      const token = await preview(stationId);
+      await hold({ at: Date.now() - 14 * 60000 });
+      expect(await blockers()).toMatchObject({ pendingCommand: true });
+      await expect(db.transaction((t) => guard(stationId, token, t))).rejects.toThrow(
+        /pending start/,
+      );
+      await clear();
+      await hold({ at: Date.now() - 16 * 60000 });
+      expect(await blockers()).toMatchObject({ pendingCommand: false });
+      await db.transaction((t) => guard(stationId, token, t));
+    });
+    it('restores the previous rule when the migration is reverted', async () => {
+      await hold({ at: Date.now() - 16 * 60000 });
+      await holdExpiry.down(db.getQueryInterface());
+      expect(await blockers()).toMatchObject({ pendingCommand: true });
+      await holdExpiry.up(db.getQueryInterface());
+      expect(await blockers()).toMatchObject({ pendingCommand: false });
+    });
   });
 
   it('serializes an incoming start with edit and holds the station until finalization', async () => {

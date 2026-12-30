@@ -24,8 +24,10 @@ export async function hasCommandHolds(db: Sequelize, transaction?: Transaction) 
   return (rows[0] as { installed: boolean }).installed;
 }
 
-// Only retire a single unambiguous dispatch when the matching transaction is
-// being recorded. Older events and unrelated local starts cannot release it.
+// A recorded start settles every attempt by the same driver on that connector:
+// a charger runs one session per connector. The start time comes from the charger
+// clock, which can run behind the server, so allow for one minute of difference.
+// Replayed offline starts and unrelated local starts cannot release a hold.
 export async function consumeRemoteStart(
   db: Sequelize,
   transaction: Transaction,
@@ -37,15 +39,14 @@ export async function consumeRemoteStart(
   if (!(await hasCommandHolds(db, transaction))) return;
   const ocpp16 = 'idTag' in match;
   await db.query(
-    `WITH candidates AS (
-    SELECT id FROM "StationCommandHolds" WHERE "tenantId"=$1 AND "stationId"=$2 AND "requestedAt"<=$3
+    `DELETE FROM "StationCommandHolds" WHERE "tenantId"=$1 AND "stationId"=$2
+      AND "requestedAt"<=$3::timestamptz+interval '1 minute'
       AND action=$4 AND ${
         ocpp16
           ? `("physicalConnectorId" IS NULL OR "physicalConnectorId"=$5)
         AND "tokenFingerprint"=encode(sha256(convert_to(id || $6::text,'UTF8')),'hex')`
           : '"remoteStartId"=$5'
-      }
-  ) DELETE FROM "StationCommandHolds" WHERE id=(SELECT min(id) FROM candidates HAVING count(*)=1)`,
+      }`,
     {
       bind: [
         tenantId,
