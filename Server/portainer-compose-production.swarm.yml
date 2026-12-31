@@ -13,7 +13,15 @@ x-common-depends: &common-depends
     - amqp-broker
 
 x-common-image: &common-image
-  image: ghcr.io/tinkerve/citrineos-server:v1.8.6
+  image: ghcr.io/tinkerve/citrineos-server:v1.8.11
+
+# Docker's default log has no size limit and has filled the production disk before.
+x-common-logging: &common-logging
+  logging:
+    driver: json-file
+    options:
+      max-size: '100m'
+      max-file: '5'
 
 services:
   amqp-broker:
@@ -39,7 +47,7 @@ services:
       timeout: 10s
       retries: 3
   citrine:
-    <<: [*common-image, *common-depends]
+    <<: [*common-image, *common-depends, *common-logging]
     ports:
       #   - 8080:8080
       - 8081:8081
@@ -82,6 +90,7 @@ services:
       - traefik_proxy
 
   graphql-engine:
+    <<: *common-logging
     image: hasura/graphql-engine:v2.40.3.cli-migrations-v3
     volumes:
       - ./hasura-metadata:/hasura-metadata
@@ -102,6 +111,9 @@ services:
       HASURA_GRAPHQL_DEV_MODE: 'true'
       HASURA_GRAPHQL_ENABLED_LOG_TYPES: startup, http-log, webhook-log, websocket-log, query-log
       HASURA_GRAPHQL_ENABLE_TELEMETRY: 'false'
+      ## This path does not exist on purpose. Otherwise every start replaces the
+      ## live metadata with the files in ./hasura-metadata, which can be older.
+      HASURA_GRAPHQL_METADATA_DIR: /metadata-not-applied
       ## uncomment next line to run console offline (i.e load console assets from server instead of CDN)
       # HASURA_GRAPHQL_CONSOLE_ASSETS_DIR: /srv/console-assets
       ## uncomment next line to set an admin secret - warning, without configuration this will cause upstream services to fail
